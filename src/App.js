@@ -174,6 +174,7 @@ const exportPDF = (form) => {
     <div class="card">
       <div class="card-title">📋 Chantier</div>
       ${[["Client", form.chantierNom], ["Adresse", form.chantierAdresse], ["Contact", form.clientNom + (form.clientTel ? ` — ${form.clientTel}` : "")], ["Technicien", form.technicien], ["Date", form.date]].filter(([, v]) => v).map(([k, v]) => `<div class="row"><span class="key">${k}</span><span class="val">${v}</span></div>`).join("")}
+      ${form.gps ? `<div class="row"><span class="key">📍 GPS</span><span class="val"><a href="https://www.google.com/maps?q=${form.gps.lat},${form.gps.lng}" target="_blank" style="color:#1565C0;">${form.gps.lat.toFixed(5)}, ${form.gps.lng.toFixed(5)} — Ouvrir Maps</a></span></div>` : ""}
     </div>
     <div class="card">
       <div class="card-title">📐 Relevés (${(form.items || []).length} ouvrage${(form.items || []).length > 1 ? "s" : ""})</div>
@@ -246,11 +247,32 @@ function AddItemForm({ onValidate, onCancel, index }) {
   const [item, setItem] = useState(emptyItem());
   const fileRef = useRef(null);
   const upd = (k, v) => setItem((p) => ({ ...p, [k]: v }));
+
+  const compressImage = (file) => new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        const MAX = 1000;
+        let w = img.width, h = img.height;
+        if (w > MAX || h > MAX) {
+          if (w > h) { h = Math.round(h * MAX / w); w = MAX; }
+          else { w = Math.round(w * MAX / h); h = MAX; }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", 0.7));
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+
   const handlePhoto = (e) => {
-    Array.from(e.target.files).forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = (ev) => setItem((p) => ({ ...p, photos: [...p.photos, ev.target.result] }));
-      reader.readAsDataURL(file);
+    Array.from(e.target.files).forEach(async (file) => {
+      const compressed = await compressImage(file);
+      setItem((p) => ({ ...p, photos: [...p.photos, compressed] }));
     });
   };
   const canValidate = item.type && item.largeur && item.hauteur;
@@ -372,12 +394,59 @@ export default function App() {
   const addItem = (item) => { setForm((f) => ({ ...f, items: [...f.items, { ...item, uid: Date.now() + Math.random() }] })); setAdding(false); };
   const deleteItem = (uid) => setForm((f) => ({ ...f, items: f.items.filter((i) => i.uid !== uid) }));
   const toggleOutil = (o) => setForm((f) => ({ ...f, outils: f.outils.includes(o) ? f.outils.filter((x) => x !== o) : [...f.outils, o] }));
-  const handleGlobalPhoto = (e) => { Array.from(e.target.files).forEach((file) => { const reader = new FileReader(); reader.onload = (ev) => setForm((f) => ({ ...f, photos: [...f.photos, ev.target.result] })); reader.readAsDataURL(file); }); };
+
+  const compressImageGlobal = (file) => new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        const MAX = 1000;
+        let w = img.width, h = img.height;
+        if (w > MAX || h > MAX) {
+          if (w > h) { h = Math.round(h * MAX / w); w = MAX; }
+          else { w = Math.round(w * MAX / h); h = MAX; }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", 0.7));
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+
+  const handleGlobalPhoto = (e) => {
+    Array.from(e.target.files).forEach(async (file) => {
+      const compressed = await compressImageGlobal(file);
+      setForm((f) => ({ ...f, photos: [...f.photos, compressed] }));
+    });
+  };
+
+  // Nettoie les données pour Firestore
+  const sanitize = (obj) => {
+    if (obj === null || obj === undefined) return null;
+    if (Array.isArray(obj)) return obj.map(sanitize);
+    // Préserve les objets spéciaux Firestore (serverTimestamp etc.)
+    if (typeof obj === "object" && obj.constructor && obj.constructor.name !== "Object") return obj;
+    if (typeof obj === "object") {
+      const clean = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === undefined) continue;
+        clean[k] = sanitize(v);
+      }
+      return clean;
+    }
+    return obj;
+  };
 
   const saveFiche = async () => {
     setSaving(true);
     try {
-      await addDoc(collection(db, "fiches"), { ...form, createdAt: serverTimestamp() });
+      const ts = serverTimestamp();
+      const data = sanitize({ ...form });
+      data.createdAt = ts;
+      await addDoc(collection(db, "fiches"), data);
       setForm(emptyForm()); setStep(0); setAdding(false); setView("list");
     } catch (e) { alert("Erreur : " + e.message); }
     setSaving(false);
@@ -388,7 +457,20 @@ export default function App() {
     catch (e) { alert("Erreur suppression : " + e.message); }
   };
 
-  const renderStep0 = () => (
+  const renderStep0 = () => {
+    const captureGPS = () => {
+      if (!navigator.geolocation) { alert("GPS non disponible sur cet appareil."); return; }
+      set("gpsLoading", true);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          set("gps", { lat: pos.coords.latitude, lng: pos.coords.longitude, precision: Math.round(pos.coords.accuracy) });
+          set("gpsLoading", false);
+        },
+        () => { alert("Impossible d'obtenir la position. Vérifie que la localisation est autorisée."); set("gpsLoading", false); },
+        { enableHighAccuracy: true, timeout: 10000 }
+      );
+    };
+    return (
     <div>
       <div style={S.card}>
         <div style={S.cardTitle}>Informations chantier</div>
@@ -404,10 +486,47 @@ export default function App() {
           <div style={S.flex1}><label style={S.label}>Technicien</label><input style={S.input} value={form.technicien} onChange={(e) => set("technicien", e.target.value)} placeholder="Prénom" /></div>
           <div style={S.flex1}><label style={S.label}>Date</label><input style={S.input} type="date" value={form.date} onChange={(e) => set("date", e.target.value)} /></div>
         </div>
+
+        {/* GPS */}
+        <div style={S.cardTitle}>📍 Localisation GPS</div>
+        {!form.gps ? (
+          <button
+            style={{ ...S.btnSecondary, marginTop: 0, background: "#F0F4FF", color: "#1565C0", border: "1.5px solid #90CAF9" }}
+            onClick={captureGPS}
+            disabled={form.gpsLoading}
+          >
+            {form.gpsLoading ? "⏳ Localisation en cours…" : "📍 Capturer ma position GPS"}
+          </button>
+        ) : (
+          <div style={{ background: "#E8F5E9", border: "1.5px solid #A5D6A7", borderRadius: 10, padding: "10px 14px" }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: "#2E7D32", marginBottom: 4 }}>✅ Position enregistrée</div>
+            <div style={{ fontSize: 12, color: "#555", marginBottom: 6 }}>
+              Lat : {form.gps.lat.toFixed(6)} — Lng : {form.gps.lng.toFixed(6)}<br />
+              Précision : ~{form.gps.precision} m
+            </div>
+            <div style={S.row}>
+              <a
+                href={`https://www.google.com/maps?q=${form.gps.lat},${form.gps.lng}`}
+                target="_blank"
+                rel="noreferrer"
+                style={{ flex: 1, padding: "8px", background: "#2E7D32", color: "#fff", borderRadius: 8, fontSize: 13, fontWeight: 600, textAlign: "center", textDecoration: "none" }}
+              >
+                🗺️ Ouvrir dans Maps
+              </a>
+              <button
+                style={{ ...S.btnDanger, flex: 1 }}
+                onClick={() => set("gps", null)}
+              >
+                🗑️ Supprimer
+              </button>
+            </div>
+          </div>
+        )}
       </div>
       <button style={S.btnPrimary} onClick={() => setStep(1)} disabled={!form.chantierNom}>Commencer les relevés →</button>
     </div>
   );
+  };
 
   const renderStep1 = () => (
     <div>
@@ -475,6 +594,15 @@ export default function App() {
       <div style={S.card}>
         <div style={S.cardTitle}>📋 Chantier</div>
         {[["Client", form.chantierNom], ["Adresse", form.chantierAdresse], ["Contact", form.clientNom + (form.clientTel ? ` — ${form.clientTel}` : "")], ["Technicien", form.technicien], ["Date", form.date]].map(([k, v]) => v ? <div key={k} style={S.summaryRow}><span style={S.summaryKey}>{k}</span><span style={S.summaryVal}>{v}</span></div> : null)}
+        {form.gps && (
+          <div style={{ padding: "9px 0", borderBottom: `1px solid ${C.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={S.summaryKey}>📍 GPS</span>
+            <a href={`https://www.google.com/maps?q=${form.gps.lat},${form.gps.lng}`} target="_blank" rel="noreferrer"
+              style={{ fontSize: 13, fontWeight: 600, color: "#1565C0", textDecoration: "none" }}>
+              {form.gps.lat.toFixed(5)}, {form.gps.lng.toFixed(5)} 🗺️
+            </a>
+          </div>
+        )}
       </div>
       <div style={S.card}>
         <div style={S.cardTitle}>📐 Relevés ({(form.items || []).length})</div>
