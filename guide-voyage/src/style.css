@@ -50,7 +50,7 @@ svg.i{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke
 .ticket>div{padding:18px 20px}.ticket .code{border-top:3px dashed var(--bg);display:flex;justify-content:space-between;gap:12px;align-items:center;margin-top:auto;flex-wrap:wrap}
 .ticket .code strong{font:700 24px Figtree,sans-serif}.ticket button{border-color:#3a0f05}
 .note{margin-top:16px;color:var(--mute);font-size:14px}
-.empty{padding:26px 0;display:grid;gap:12px;justify-items:start}
+.empty{padding-block:26px;display:grid;gap:12px;justify-items:start}
 details{border-bottom:1px solid var(--line)}summary{cursor:pointer;padding:18px 0;font:400 21px/1.2 "Young Serif",Georgia,serif}
 details ul,.plain{margin:0 0 20px;padding-left:20px;max-width:68ch}details li{margin-bottom:8px;overflow-wrap:anywhere}
 .big{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr))}
