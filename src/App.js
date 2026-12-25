@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from "react";
 import { newId, saveFiche as storeFiche, getAll, put } from "./storage";
 import { loadPhoto, photosOf, storePhoto } from "./photos";
+import Simulateur from "./Simulateur";
+import { canSimulate } from "./simulation";
 import { login, requestSync, startSync, watchFiches } from "./sync";
 
 const OUVRAGES = [
@@ -261,16 +263,24 @@ function SignatureCanvas({ label, onSave }) {
 function Photo({ ficheId, photo }) {
   const [src, setSrc] = useState(null);
   const [failed, setFailed] = useState(false);
+  const [zoom, setZoom] = useState(false);
   useEffect(() => {
     let active = true;
     loadPhoto(ficheId, photo).then((d) => active && setSrc(d), () => active && setFailed(true));
     return () => { active = false; };
   }, [ficheId, photo]);
-  if (src) return <img src={src} style={S.photoThumb} alt="" />;
+  if (src) {
+    return (
+      <>
+        <img src={src} style={{ ...S.photoThumb, cursor: "zoom-in" }} alt="" onClick={() => setZoom(true)} />
+        {zoom && <div role="dialog" aria-label="Photo agrandie" onClick={() => setZoom(false)} style={{ position: "fixed", inset: 0, zIndex: 150, background: `#111 url(${src}) center / contain no-repeat` }}><span style={{ position: "absolute", top: 12, right: 12, background: "#333", color: "#fff", borderRadius: 10, padding: "9px 14px", fontSize: 13, fontWeight: 700 }}>✕ Fermer</span></div>}
+      </>
+    );
+  }
   return <div style={{ ...S.photoAdd, cursor: "default", fontSize: 11, color: "#999", textAlign: "center" }}>{failed ? "Photo indisponible" : "⏳"}</div>;
 }
 
-function PhotoPicker({ ficheId, photos, onFiles, onRemove }) {
+function PhotoPicker({ ficheId, photos, onFiles, onRemove, onSimulate }) {
   const cameraRef = useRef(null);
   const galleryRef = useRef(null);
   const pick = (e) => { const files = Array.from(e.target.files); e.target.value = ""; if (files.length) onFiles(files); };
@@ -283,6 +293,7 @@ function PhotoPicker({ ficheId, photos, onFiles, onRemove }) {
           <div key={p} style={{ position: "relative" }}>
             <Photo ficheId={ficheId} photo={p} />
             <button aria-label="Retirer la photo" onClick={() => window.confirm("Retirer cette photo ?") && onRemove(p)} style={{ position: "absolute", top: 3, right: 3, background: "#C0392B", color: "#fff", border: "none", borderRadius: "50%", width: 28, height: 28, cursor: "pointer", fontSize: 13 }}>✕</button>
+            {onSimulate && <button onClick={() => onSimulate(p)} style={{ position: "absolute", left: 5, right: 5, bottom: 5, background: "rgba(232,80,10,0.92)", color: "#fff", border: "none", borderRadius: 7, padding: "7px 2px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>🪄 Simuler</button>}
           </div>
         ))}
         <div style={S.photoAdd} onClick={() => cameraRef.current.click()}><span style={{ fontSize: 24 }}>📷</span><span style={{ fontSize: 11, color: "#777" }}>Prendre</span></div>
@@ -312,6 +323,15 @@ function RalPicker({ value, customValue, onChange, onCustomChange }) {
 // L'ouvrage en cours de saisie vit dans la fiche : il est sauvegardé avant même d'être validé.
 function AddItemForm({ ficheId, item, setItem, onFiles, onValidate, onCancel, index, editing }) {
   const upd = (k, v) => setItem((p) => ({ ...p, [k]: v }));
+  const [simulated, setSimulated] = useState(null); // photo ouverte dans le simulateur
+  const simulationRef = useRef(null);
+  const startSimulation = async (e) => {
+    const files = Array.from(e.target.files); e.target.value = "";
+    if (!files.length) return;
+    const [id] = await onFiles(files);
+    if (id) setSimulated(id);
+  };
+  const ouvrage = getOuvrage(item.type);
   const canValidate = item.type && item.largeur && item.hauteur;
   return (
     <div style={{ ...S.card, border: `2px solid ${C.orange}` }}>
@@ -358,7 +378,16 @@ function AddItemForm({ ficheId, item, setItem, onFiles, onValidate, onCancel, in
         </div>
         <div style={{ marginTop: 4 }}><label style={S.label}>📝 Notes / particularités chantier</label><textarea style={S.textarea} value={item.notes} onChange={(e) => upd("notes", e.target.value)} placeholder="Feuillure, tableau biais, obstacle, détail de pose…" /></div>
         <div style={S.cardTitle}>📸 Photos</div>
-        <PhotoPicker ficheId={ficheId} photos={item.photoIds} onFiles={onFiles} onRemove={(p) => setItem((prev) => ({ ...prev, photoIds: prev.photoIds.filter((x) => x !== p) }))} />
+        {canSimulate(item.type) && (
+          <>
+            <input ref={simulationRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={startSimulation} />
+            <button style={{ ...S.btnSecondary, marginTop: 0, background: "#FFF0E8", color: C.orange }} onClick={() => simulationRef.current.click()}>🪄 Voir l'ouvrage sur une photo</button>
+            <div style={{ fontSize: 12, color: C.gray, margin: "5px 0 0" }}>Prends la photo, ou touche « Simuler » sur une photo ci-dessous.</div>
+          </>
+        )}
+        {simulated && <Simulateur ficheId={ficheId} photo={simulated} item={item} label={`${ouvrage.icon} ${ouvrage.label}`} couleurs={RAL_COLORS} onClose={() => setSimulated(null)}
+          onSave={async (image) => { if ((await onFiles([image])).length) setSimulated(null); }} />}
+        <PhotoPicker ficheId={ficheId} photos={item.photoIds} onSimulate={canSimulate(item.type) ? setSimulated : null} onFiles={onFiles} onRemove={(p) => setItem((prev) => ({ ...prev, photoIds: prev.photoIds.filter((x) => x !== p) }))} />
         <button style={{ ...S.btnGreen, opacity: canValidate ? 1 : 0.4 }} onClick={() => canValidate && onValidate()} disabled={!canValidate}>✅ Valider ce relevé</button>
         {!canValidate && <div style={{ textAlign: "center", fontSize: 12, color: C.gray, marginTop: 4 }}>Largeur et hauteur obligatoires</div>}
       </>)}
@@ -508,10 +537,12 @@ export default function App() {
   // Une photo à la fois, pour ne pas saturer la mémoire ; `target` = fiche ou relevé en cours.
   const addPhotos = async (files, target) => {
     let failed = 0;
+    const saved = [];
     for (let i = 0; i < files.length; i++) {
       setBusy(`Enregistrement de la photo ${i + 1}/${files.length}…`);
       try {
         const id = await storePhoto(files[i]);
+        saved.push(id);
         setForm((f) => {
           const next = { ...f, allPhotoIds: [...f.allPhotoIds, id] };
           if (target === "item" && f.draftItem) next.draftItem = { ...f.draftItem, photoIds: [...f.draftItem.photoIds, id] };
@@ -522,6 +553,7 @@ export default function App() {
     }
     setBusy(null);
     if (failed) alert(`${failed} photo(s) n'ont pas pu être enregistrées. Reprends-les.`);
+    return saved;
   };
 
   const finishFiche = async () => {
