@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
-import { db } from "./firebase";
-import { collection, addDoc, deleteDoc, doc, onSnapshot, orderBy, query, serverTimestamp } from "firebase/firestore";
+import { newId, saveFiche as storeFiche, getAll, put } from "./storage";
+import { loadPhoto, photosOf, storePhoto } from "./photos";
+import { login, requestSync, startSync, watchFiches } from "./sync";
 
 const OUVRAGES = [
   { id: "fenetre", label: "Fenêtre", icon: "🪟" },
@@ -48,20 +49,31 @@ const couleurLabel = (item) =>
   item.couleurRAL ? `${item.couleurRAL.code} — ${item.couleurRAL.name}` : item.couleurCustom || "Non définie";
 
 const emptyItem = () => ({
-  uid: Date.now() + Math.random(),
+  uid: newId(),
   type: "", labelAutre: "", largeur: "", hauteur: "",
   avecProfondeur: false, profondeur: "", reference: "",
   couleurRAL: null, couleurCustom: "", bicolore: false,
   couleurInt: null, couleurIntCustom: "",
-  precisions: "", notes: "", photos: [],
+  precisions: "", notes: "", photoIds: [],
 });
 
 const emptyForm = () => ({
+  id: newId(), statut: "brouillon", createdAtMs: Date.now(), draftItem: null, allPhotoIds: [],
   chantierNom: "", chantierAdresse: "", clientNom: "", clientTel: "", technicien: "",
   date: new Date().toISOString().slice(0, 10),
-  items: [], promesses: "", outils: [], observations: "", photos: [],
+  items: [], promesses: "", outils: [], observations: "", photoIds: [],
   sigMacon: null, sigClient: null, nomMacon: "", nomClient: "",
 });
+
+const itemHasContent = (i) => !!i && !!(i.type || photosOf(i).length);
+const formHasContent = (f) =>
+  !!(f.chantierNom || f.chantierAdresse || f.clientNom || f.clientTel || f.technicien || f.gps || f.items.length || itemHasContent(f.draftItem));
+
+// Fiche ouverte : rouverte automatiquement si le téléphone ferme l'appli (appareil photo, appel…).
+const OPEN_KEY = "ficheOuverte";
+const rememberOpenFiche = (id) => { try { localStorage.setItem(OPEN_KEY, id); } catch (e) { /* mode privé */ } };
+const openFicheId = () => { try { return localStorage.getItem(OPEN_KEY); } catch (e) { return null; } };
+export const forgetOpenFiche = () => { try { localStorage.removeItem(OPEN_KEY); } catch (e) { /* mode privé */ } };
 
 const C = { orange: "#E8500A", dark: "#1A1A1A", bg: "#F5F4F0", white: "#fff", gray: "#888", light: "#E0DDD8", soft: "#FAFAFA", border: "#F0EEE9" };
 
@@ -103,7 +115,25 @@ const S = {
 
 // ─── PDF EXPORT ───────────────────────────────────────────────────────────────
 
-const exportPDF = (form) => {
+const escapeHTML = (v) => {
+  if (typeof v === "string") return v.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  if (Array.isArray(v)) return v.map(escapeHTML);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, escapeHTML(x)]));
+  return v;
+};
+
+const exportPDF = async (fiche) => {
+  // Ouvrir la fenêtre tout de suite, sinon le téléphone la bloque.
+  const win = window.open("", "_blank");
+  if (!win) { alert("Le téléphone a bloqué l'ouverture du PDF. Autorise les fenêtres pop-up pour ce site."); return; }
+  win.document.write("Préparation du PDF…");
+  let missing = 0;
+  const resolvePhotos = async (o) => {
+    const data = await Promise.all(photosOf(o).map((ref) => loadPhoto(fiche.id, ref).catch(() => { missing++; return null; })));
+    return { ...o, photos: data.filter(Boolean) };
+  };
+  const form = escapeHTML({ ...(await resolvePhotos(fiche)), items: await Promise.all((fiche.items || []).map(resolvePhotos)) });
+
   const getO = (id) => OUVRAGES.find((o) => o.id === id);
   const cl = (item) => item.couleurRAL ? `${item.couleurRAL.code} — ${item.couleurRAL.name}` : item.couleurCustom || "Non définie";
 
@@ -191,10 +221,12 @@ const exportPDF = (form) => {
 </body>
 </html>`;
 
-  const win = window.open("", "_blank");
+  win.document.open();
   win.document.write(html);
   win.document.close();
-  setTimeout(() => win.print(), 500);
+  await Promise.all(Array.from(win.document.images).map((i) => i.decode().catch(() => {})));
+  if (missing) alert(`${missing} photo(s) indisponible(s) sans réseau : elles ne sont pas dans ce PDF.`);
+  win.print();
 };
 
 // ─── SIGNATURE CANVAS ────────────────────────────────────────────────────────
@@ -210,7 +242,7 @@ function SignatureCanvas({ label, onSave }) {
   };
   const start = (e) => { e.preventDefault(); drawing.current = true; const c = ref.current; const ctx = c.getContext("2d"); const p = getPos(e, c); ctx.beginPath(); ctx.moveTo(p.x, p.y); };
   const draw = (e) => { e.preventDefault(); if (!drawing.current) return; const c = ref.current; const ctx = c.getContext("2d"); ctx.strokeStyle = "#1A1A1A"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; const p = getPos(e, c); ctx.lineTo(p.x, p.y); ctx.stroke(); setSigned(true); };
-  const stop = (e) => { e?.preventDefault(); drawing.current = false; if (signed && ref.current) onSave(ref.current.toDataURL()); };
+  const stop = (e) => { e?.preventDefault(); const was = drawing.current; drawing.current = false; if ((was || e?.type === "click") && signed && ref.current) onSave(ref.current.toDataURL()); };
   const clear = () => { ref.current.getContext("2d").clearRect(0, 0, ref.current.width, ref.current.height); setSigned(false); onSave(null); };
   return (
     <div style={{ marginBottom: 16 }}>
@@ -223,6 +255,40 @@ function SignatureCanvas({ label, onSave }) {
         <button style={S.btnDanger} onClick={clear}>🗑️ Effacer</button>
       </div>
     </div>
+  );
+}
+
+function Photo({ ficheId, photo }) {
+  const [src, setSrc] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    loadPhoto(ficheId, photo).then((d) => active && setSrc(d), () => active && setFailed(true));
+    return () => { active = false; };
+  }, [ficheId, photo]);
+  if (src) return <img src={src} style={S.photoThumb} alt="" />;
+  return <div style={{ ...S.photoAdd, cursor: "default", fontSize: 11, color: "#999", textAlign: "center" }}>{failed ? "Photo indisponible" : "⏳"}</div>;
+}
+
+function PhotoPicker({ ficheId, photos, onFiles, onRemove }) {
+  const cameraRef = useRef(null);
+  const galleryRef = useRef(null);
+  const pick = (e) => { const files = Array.from(e.target.files); e.target.value = ""; if (files.length) onFiles(files); };
+  return (
+    <>
+      <input ref={cameraRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={pick} />
+      <input ref={galleryRef} type="file" accept="image/*" multiple style={{ display: "none" }} onChange={pick} />
+      <div style={S.photoGrid}>
+        {photos.map((p) => (
+          <div key={p} style={{ position: "relative" }}>
+            <Photo ficheId={ficheId} photo={p} />
+            <button aria-label="Retirer la photo" onClick={() => window.confirm("Retirer cette photo ?") && onRemove(p)} style={{ position: "absolute", top: 3, right: 3, background: "#C0392B", color: "#fff", border: "none", borderRadius: "50%", width: 28, height: 28, cursor: "pointer", fontSize: 13 }}>✕</button>
+          </div>
+        ))}
+        <div style={S.photoAdd} onClick={() => cameraRef.current.click()}><span style={{ fontSize: 24 }}>📷</span><span style={{ fontSize: 11, color: "#777" }}>Prendre</span></div>
+        <div style={S.photoAdd} onClick={() => galleryRef.current.click()}><span style={{ fontSize: 24 }}>🖼️</span><span style={{ fontSize: 11, color: "#777" }}>Galerie</span></div>
+      </div>
+    </>
   );
 }
 
@@ -243,45 +309,16 @@ function RalPicker({ value, customValue, onChange, onCustomChange }) {
   );
 }
 
-function AddItemForm({ onValidate, onCancel, index }) {
-  const [item, setItem] = useState(emptyItem());
-  const fileRef = useRef(null);
+// L'ouvrage en cours de saisie vit dans la fiche : il est sauvegardé avant même d'être validé.
+function AddItemForm({ ficheId, item, setItem, onFiles, onValidate, onCancel, index, editing }) {
   const upd = (k, v) => setItem((p) => ({ ...p, [k]: v }));
-
-  const compressImage = (file) => new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const img = new Image();
-      img.onload = () => {
-        const MAX = 1000;
-        let w = img.width, h = img.height;
-        if (w > MAX || h > MAX) {
-          if (w > h) { h = Math.round(h * MAX / w); w = MAX; }
-          else { w = Math.round(w * MAX / h); h = MAX; }
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = w; canvas.height = h;
-        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/jpeg", 0.7));
-      };
-      img.src = ev.target.result;
-    };
-    reader.readAsDataURL(file);
-  });
-
-  const handlePhoto = (e) => {
-    Array.from(e.target.files).forEach(async (file) => {
-      const compressed = await compressImage(file);
-      setItem((p) => ({ ...p, photos: [...p.photos, compressed] }));
-    });
-  };
   const canValidate = item.type && item.largeur && item.hauteur;
   return (
     <div style={{ ...S.card, border: `2px solid ${C.orange}` }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <div style={S.itemNum}>{index}</div>
-          <span style={{ fontSize: 15, fontWeight: 700 }}>Nouveau relevé</span>
+          <span style={{ fontSize: 15, fontWeight: 700 }}>{editing ? "Modifier le relevé" : "Nouveau relevé"}</span>
         </div>
         {onCancel && <button style={S.btnDanger} onClick={onCancel}>✕ Annuler</button>}
       </div>
@@ -321,24 +358,15 @@ function AddItemForm({ onValidate, onCancel, index }) {
         </div>
         <div style={{ marginTop: 4 }}><label style={S.label}>📝 Notes / particularités chantier</label><textarea style={S.textarea} value={item.notes} onChange={(e) => upd("notes", e.target.value)} placeholder="Feuillure, tableau biais, obstacle, détail de pose…" /></div>
         <div style={S.cardTitle}>📸 Photos</div>
-        <input ref={fileRef} type="file" accept="image/*" multiple capture="environment" style={{ display: "none" }} onChange={handlePhoto} />
-        <div style={S.photoGrid}>
-          {item.photos.map((p, i) => (
-            <div key={i} style={{ position: "relative" }}>
-              <img src={p} style={S.photoThumb} alt="" />
-              <button onClick={() => setItem((prev) => ({ ...prev, photos: prev.photos.filter((_, j) => j !== i) }))} style={{ position: "absolute", top: 3, right: 3, background: "#C0392B", color: "#fff", border: "none", borderRadius: "50%", width: 20, height: 20, cursor: "pointer", fontSize: 11 }}>✕</button>
-            </div>
-          ))}
-          <div style={S.photoAdd} onClick={() => fileRef.current.click()}><span style={{ fontSize: 26, color: "#CCC" }}>+</span><span style={{ fontSize: 10, color: "#AAA" }}>Photo</span></div>
-        </div>
-        <button style={{ ...S.btnGreen, opacity: canValidate ? 1 : 0.4 }} onClick={() => canValidate && onValidate(item)} disabled={!canValidate}>✅ Valider ce relevé</button>
+        <PhotoPicker ficheId={ficheId} photos={item.photoIds} onFiles={onFiles} onRemove={(p) => setItem((prev) => ({ ...prev, photoIds: prev.photoIds.filter((x) => x !== p) }))} />
+        <button style={{ ...S.btnGreen, opacity: canValidate ? 1 : 0.4 }} onClick={() => canValidate && onValidate()} disabled={!canValidate}>✅ Valider ce relevé</button>
         {!canValidate && <div style={{ textAlign: "center", fontSize: 12, color: C.gray, marginTop: 4 }}>Largeur et hauteur obligatoires</div>}
       </>)}
     </div>
   );
 }
 
-function ItemSummaryCard({ item, index, onDelete }) {
+function ItemSummaryCard({ ficheId, item, index, onDelete, onEdit }) {
   const [open, setOpen] = useState(false);
   const o = getOuvrage(item.type);
   const label = item.type === "autre" ? (item.labelAutre || "Autre") : o?.label;
@@ -354,6 +382,7 @@ function ItemSummaryCard({ item, index, onDelete }) {
         </div>
         <div style={{ display: "flex", gap: 6 }}>
           <button style={S.btnSmall} onClick={() => setOpen(!open)}>{open ? "▲" : "▼"}</button>
+          {onEdit && <button aria-label="Modifier le relevé" style={S.btnSmall} onClick={onEdit}>✏️</button>}
           {onDelete && <button style={S.btnDanger} onClick={onDelete}>🗑️</button>}
         </div>
       </div>
@@ -364,7 +393,7 @@ function ItemSummaryCard({ item, index, onDelete }) {
           {item.bicolore && <div style={{ fontSize: 12, color: "#555", marginBottom: 3 }}>Couleur int. : {item.couleurInt ? `${item.couleurInt.code}` : item.couleurIntCustom || "—"}</div>}
           {item.precisions && <div style={{ fontSize: 12, background: "#FFFBF0", border: "1px solid #F5D67A", borderRadius: 6, padding: "5px 8px", marginBottom: 4, whiteSpace: "pre-line" }}>🔧 {item.precisions}</div>}
           {item.notes && <div style={{ fontSize: 12, color: "#777", fontStyle: "italic" }}>📝 {item.notes}</div>}
-          {item.photos?.length > 0 && <div style={S.photoGrid}>{item.photos.map((p, i) => <img key={i} src={p} style={S.photoThumb} alt="" />)}</div>}
+          {photosOf(item).length > 0 && <div style={S.photoGrid}>{photosOf(item).map((p, i) => <Photo key={i} ficheId={ficheId} photo={p} />)}</div>}
         </div>
       )}
     </div>
@@ -374,99 +403,183 @@ function ItemSummaryCard({ item, index, onDelete }) {
 const STEPS = ["Chantier", "Relevés", "Options", "Signatures", "Récap"];
 
 export default function App() {
-  const [step, setStep] = useState(0);
-  const [fiches, setFiches] = useState([]);
+  const [ready, setReady] = useState(false);
   const [view, setView] = useState("home");
-  const [form, setForm] = useState(emptyForm());
-  const [adding, setAdding] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [form, setForm] = useState(emptyForm);   // fiche en cours de saisie
+  const [step, setStep] = useState(0);
+  const [detail, setDetail] = useState(null);    // fiche consultée
+  const [remote, setRemote] = useState([]);
+  const [remoteError, setRemoteError] = useState(null);
+  const [locals, setLocals] = useState([]);
+  const [confirmed, setConfirmed] = useState({}); // id → rev reçue par le serveur
+  const [max, setMax] = useState(30);
+  const [connected, setConnected] = useState(null);
+  const [syncError, setSyncError] = useState(null);
+  const [localError, setLocalError] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [gpsLoading, setGpsLoading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null);
-  const fileRef = useRef(null);
+  const [code, setCode] = useState("");
+  const [loginError, setLoginError] = useState(null);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
+  const refreshLocals = async () => {
+    const [fs, sy] = await Promise.all([getAll("fiches"), getAll("sync")]);
+    setLocals(fs);
+    setConfirmed(Object.fromEntries(sy.map((x) => [x.id, x.rev])));
+    return fs;
+  };
+
+  const localFailure = (e) => {
+    console.error(e);
+    setLocalError(e?.name === "QuotaExceededError"
+      ? "La mémoire du téléphone est pleine : libère de la place, la saisie n'est plus sauvegardée."
+      : "La sauvegarde sur ce téléphone ne fonctionne pas (navigation privée ?). Ne ferme pas l'appli avant d'avoir noté tes mesures.");
+  };
+
+  // Démarrage : retrouve la fiche qui était ouverte.
   useEffect(() => {
-    const q = query(collection(db, "fiches"), orderBy("createdAt", "desc"));
-    const unsub = onSnapshot(q, (snap) => { setFiches(snap.docs.map((d) => ({ id: d.id, ...d.data() }))); setLoading(false); });
-    return unsub;
+    let done = false;
+    const finish = () => { done = true; setReady(true); };
+    const guard = setTimeout(() => { if (!done) { localFailure(new Error("IndexedDB ne répond pas")); finish(); } }, 5000);
+    navigator.storage?.persist?.().catch(() => {});
+    refreshLocals().then((fs) => {
+      if (done) return;
+      const f = fs.find((x) => x.id === openFicheId() && x.statut === "brouillon" && !x.deleted);
+      if (f) { setForm(f); setStep(f.step || 0); setView("new"); setNotice("✅ Fiche retrouvée : tu reprends là où tu en étais."); }
+      finish();
+    }).catch((e) => { if (!done) { localFailure(e); finish(); } });
+    return () => { done = true; clearTimeout(guard); };
   }, []);
 
-  const addItem = (item) => { setForm((f) => ({ ...f, items: [...f.items, { ...item, uid: Date.now() + Math.random() }] })); setAdding(false); };
-  const deleteItem = (uid) => setForm((f) => ({ ...f, items: f.items.filter((i) => i.uid !== uid) }));
+  // Sauvegarde sur le téléphone à chaque modification, puis envoi au cloud.
+  useEffect(() => {
+    if (!ready || !formHasContent(form)) return;
+    storeFiche({ ...form, step }).then(() => { setLocalError(null); requestSync(4000); }, localFailure);
+  }, [ready, form, step]);
+
+  useEffect(() => startSync((s) => {
+    if ("connected" in s) setConnected(s.connected);
+    if ("error" in s) setSyncError(s.error);
+    if (s.changed) refreshLocals().catch(localFailure);
+  }), []);
+
+  useEffect(() => {
+    if (!connected) return undefined;
+    let retry = null, stop = () => {};
+    const listen = () => {
+      stop = watchFiches(max, (d) => { setRemote(d); setRemoteError(null); }, (e) => { setRemoteError(e); retry = setTimeout(listen, 30000); });
+    };
+    listen();
+    return () => { clearTimeout(retry); stop(); };
+  }, [connected, max]);
+
+  useEffect(() => {
+    if (!notice) return undefined;
+    const t = setTimeout(() => setNotice(null), 6000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  // La copie du téléphone prime : elle est toujours au moins aussi récente que celle du cloud.
+  const localIds = new Set(locals.map((f) => f.id));
+  const time = (f) => f.createdAtMs || f.createdAt?.toMillis?.() || 0;
+  const fiches = [...locals.filter((f) => !f.deleted), ...remote.filter((f) => !localIds.has(f.id))].sort((a, b) => time(b) - time(a));
+  const drafts = locals.filter((f) => f.statut === "brouillon" && !f.deleted);
+  const pending = locals.filter((f) => confirmed[f.id] !== f.rev && !f.deleted).length;
+
+  const go = (v) => { setView(v); setConfirmDelete(null); refreshLocals().catch(localFailure); window.scrollTo(0, 0); };
+  const goHome = () => { forgetOpenFiche(); go("home"); };
+  const openDraft = (f) => {
+    rememberOpenFiche(f.id);
+    if (f.id !== form.id) { setForm(f); setStep(f.step || 0); } // sinon elle est déjà en mémoire, à jour
+    go("new");
+  };
+
+  const setDraftItem = (fn) => setForm((f) => ({ ...f, draftItem: f.draftItem && fn(f.draftItem) }));
+  const validateItem = () => setForm((f) => {
+    const exists = f.items.some((i) => i.uid === f.draftItem.uid);
+    return { ...f, draftItem: null, items: exists ? f.items.map((i) => (i.uid === f.draftItem.uid ? f.draftItem : i)) : [...f.items, f.draftItem] };
+  });
+  const cancelItem = () => { if (!itemHasContent(form.draftItem) || window.confirm("Abandonner la saisie de ce relevé ?")) set("draftItem", null); };
+  const deleteItem = (uid) => { if (window.confirm("Supprimer ce relevé ?")) setForm((f) => ({ ...f, items: f.items.filter((i) => i.uid !== uid) })); };
   const toggleOutil = (o) => setForm((f) => ({ ...f, outils: f.outils.includes(o) ? f.outils.filter((x) => x !== o) : [...f.outils, o] }));
 
-  const compressImageGlobal = (file) => new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const img = new Image();
-      img.onload = () => {
-        const MAX = 1000;
-        let w = img.width, h = img.height;
-        if (w > MAX || h > MAX) {
-          if (w > h) { h = Math.round(h * MAX / w); w = MAX; }
-          else { w = Math.round(w * MAX / h); h = MAX; }
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = w; canvas.height = h;
-        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/jpeg", 0.7));
-      };
-      img.src = ev.target.result;
-    };
-    reader.readAsDataURL(file);
-  });
-
-  const handleGlobalPhoto = (e) => {
-    Array.from(e.target.files).forEach(async (file) => {
-      const compressed = await compressImageGlobal(file);
-      setForm((f) => ({ ...f, photos: [...f.photos, compressed] }));
-    });
-  };
-
-  // Nettoie les données pour Firestore
-  const sanitize = (obj) => {
-    if (obj === null || obj === undefined) return null;
-    if (Array.isArray(obj)) return obj.map(sanitize);
-    // Préserve les objets spéciaux Firestore (serverTimestamp etc.)
-    if (typeof obj === "object" && obj.constructor && obj.constructor.name !== "Object") return obj;
-    if (typeof obj === "object") {
-      const clean = {};
-      for (const [k, v] of Object.entries(obj)) {
-        if (v === undefined) continue;
-        clean[k] = sanitize(v);
-      }
-      return clean;
+  // Une photo à la fois, pour ne pas saturer la mémoire ; `target` = fiche ou relevé en cours.
+  const addPhotos = async (files, target) => {
+    let failed = 0;
+    for (let i = 0; i < files.length; i++) {
+      setBusy(`Enregistrement de la photo ${i + 1}/${files.length}…`);
+      try {
+        const id = await storePhoto(files[i]);
+        setForm((f) => {
+          const next = { ...f, allPhotoIds: [...f.allPhotoIds, id] };
+          if (target === "item" && f.draftItem) next.draftItem = { ...f.draftItem, photoIds: [...f.draftItem.photoIds, id] };
+          else next.photoIds = [...f.photoIds, id];
+          return next;
+        });
+      } catch (e) { failed++; if (e?.name === "QuotaExceededError") localFailure(e); }
     }
-    return obj;
+    setBusy(null);
+    if (failed) alert(`${failed} photo(s) n'ont pas pu être enregistrées. Reprends-les.`);
   };
 
-  const saveFiche = async () => {
-    setSaving(true);
+  const finishFiche = async () => {
+    setBusy("Enregistrement…");
     try {
-      const ts = serverTimestamp();
-      const data = sanitize({ ...form });
-      data.createdAt = ts;
-      await addDoc(collection(db, "fiches"), data);
-      setForm(emptyForm()); setStep(0); setAdding(false); setView("list");
-    } catch (e) { alert("Erreur : " + e.message); }
-    setSaving(false);
+      await storeFiche({ ...form, step: 0, statut: "terminee" });
+      forgetOpenFiche(); setForm(emptyForm()); setStep(0); go("list");
+      setNotice("✅ Fiche enregistrée sur ce téléphone.");
+      requestSync();
+    } catch (e) { localFailure(e); alert("La fiche n'a pas pu être enregistrée. Elle reste ouverte : réessaie."); }
+    setBusy(null);
   };
 
-  const deleteFiche = async (id) => {
-    try { await deleteDoc(doc(db, "fiches", id)); setView("list"); setConfirmDelete(null); }
-    catch (e) { alert("Erreur suppression : " + e.message); }
+  const deleteFiche = async (f) => {
+    try {
+      await storeFiche({ id: f.id, deleted: true, allPhotoIds: f.allPhotoIds || [] });
+      if (form.id === f.id) setForm(emptyForm());
+      requestSync(); go("list");
+    } catch (e) { localFailure(e); alert("Suppression impossible."); }
+  };
+
+  // Brouillon d'un autre appareil : on travaille sur une copie, personne n'écrase la saisie de l'autre.
+  const copyDraft = async (f) => {
+    setBusy("Récupération de la fiche…");
+    try {
+      const ids = {};
+      for (const ref of [f, f.draftItem, ...(f.items || [])].filter(Boolean).flatMap(photosOf)) {
+        const data = await loadPhoto(f.id, ref);
+        ids[ref] = newId();
+        await put("photos", { id: ids[ref], data });
+      }
+      const conv = (o) => o && ({ ...o, photoIds: photosOf(o).map((r) => ids[r]) });
+      const { createdAt, rev, ...rest } = f;
+      openDraft({ ...emptyForm(), ...conv(rest), id: newId(), createdAtMs: Date.now(), allPhotoIds: Object.values(ids), items: (f.items || []).map(conv), draftItem: conv(f.draftItem) || null });
+    } catch (e) { alert("Impossible de récupérer toutes les photos de cette fiche. Vérifie le réseau et réessaie."); }
+    setBusy(null);
+  };
+
+  const submitLogin = async (e) => {
+    e.preventDefault();
+    setBusy("Connexion…"); setLoginError(await login(code)); setCode(""); setBusy(null);
+  };
+
+  const syncBadge = (f) => {
+    if (!localIds.has(f.id) || confirmed[f.id] === f.rev) return <span style={S.tag("green")}>☁️ Dans le cloud</span>;
+    return <span style={S.tag()}>📱 Sur ce téléphone</span>;
   };
 
   const renderStep0 = () => {
     const captureGPS = () => {
       if (!navigator.geolocation) { alert("GPS non disponible sur cet appareil."); return; }
-      set("gpsLoading", true);
+      setGpsLoading(true);
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           set("gps", { lat: pos.coords.latitude, lng: pos.coords.longitude, precision: Math.round(pos.coords.accuracy) });
-          set("gpsLoading", false);
+          setGpsLoading(false);
         },
-        () => { alert("Impossible d'obtenir la position. Vérifie que la localisation est autorisée."); set("gpsLoading", false); },
+        () => { alert("Impossible d'obtenir la position. Vérifie que la localisation est autorisée."); setGpsLoading(false); },
         { enableHighAccuracy: true, timeout: 10000 }
       );
     };
@@ -493,9 +606,9 @@ export default function App() {
           <button
             style={{ ...S.btnSecondary, marginTop: 0, background: "#F0F4FF", color: "#1565C0", border: "1.5px solid #90CAF9" }}
             onClick={captureGPS}
-            disabled={form.gpsLoading}
+            disabled={gpsLoading}
           >
-            {form.gpsLoading ? "⏳ Localisation en cours…" : "📍 Capturer ma position GPS"}
+            {gpsLoading ? "⏳ Localisation en cours…" : "📍 Capturer ma position GPS"}
           </button>
         ) : (
           <div style={{ background: "#E8F5E9", border: "1.5px solid #A5D6A7", borderRadius: 10, padding: "10px 14px" }}>
@@ -528,11 +641,14 @@ export default function App() {
   );
   };
 
+  const adding = !!form.draftItem;
+  const editIndex = form.items.findIndex((i) => i.uid === form.draftItem?.uid);
+
   const renderStep1 = () => (
     <div>
-      {form.items.length > 0 && <div style={S.card}><div style={S.cardTitle}>✅ Relevés validés ({form.items.length})</div>{form.items.map((item, i) => <ItemSummaryCard key={item.uid} item={item} index={i + 1} onDelete={() => deleteItem(item.uid)} />)}</div>}
-      {adding ? <AddItemForm index={form.items.length + 1} onValidate={addItem} onCancel={form.items.length > 0 ? () => setAdding(false) : null} />
-        : <button style={{ ...S.btnPrimary, background: form.items.length === 0 ? C.orange : "#333" }} onClick={() => setAdding(true)}>➕ {form.items.length === 0 ? "Ajouter le premier relevé" : "Ajouter un autre relevé"}</button>}
+      {form.items.length > 0 && <div style={S.card}><div style={S.cardTitle}>✅ Relevés validés ({form.items.length})</div>{form.items.map((item, i) => <ItemSummaryCard key={item.uid} ficheId={form.id} item={item} index={i + 1} onEdit={adding ? null : () => set("draftItem", item)} onDelete={adding ? null : () => deleteItem(item.uid)} />)}</div>}
+      {adding ? <AddItemForm ficheId={form.id} item={form.draftItem} setItem={setDraftItem} onFiles={(files) => addPhotos(files, "item")} editing={editIndex >= 0} index={editIndex >= 0 ? editIndex + 1 : form.items.length + 1} onValidate={validateItem} onCancel={cancelItem} />
+        : <button style={{ ...S.btnPrimary, background: form.items.length === 0 ? C.orange : "#333" }} onClick={() => set("draftItem", emptyItem())}>➕ {form.items.length === 0 ? "Ajouter le premier relevé" : "Ajouter un autre relevé"}</button>}
       {form.items.length > 0 && !adding && <div style={S.row}><button style={{ ...S.btnSecondary, flex: 1 }} onClick={() => setStep(0)}>← Retour</button><button style={{ ...S.btnPrimary, flex: 2, marginTop: 6 }} onClick={() => setStep(2)}>Options →</button></div>}
       {form.items.length === 0 && !adding && <button style={S.btnSecondary} onClick={() => setStep(0)}>← Retour</button>}
     </div>
@@ -556,11 +672,7 @@ export default function App() {
       </div>
       <div style={S.card}>
         <div style={S.cardTitle}>📸 Photos générales</div>
-        <input ref={fileRef} type="file" accept="image/*" multiple capture="environment" style={{ display: "none" }} onChange={handleGlobalPhoto} />
-        <div style={S.photoGrid}>
-          {form.photos.map((p, i) => (<div key={i} style={{ position: "relative" }}><img src={p} style={S.photoThumb} alt="" /><button onClick={() => setForm((f) => ({ ...f, photos: f.photos.filter((_, j) => j !== i) }))} style={{ position: "absolute", top: 3, right: 3, background: "#C0392B", color: "#fff", border: "none", borderRadius: "50%", width: 20, height: 20, cursor: "pointer", fontSize: 11 }}>✕</button></div>))}
-          <div style={S.photoAdd} onClick={() => fileRef.current.click()}><span style={{ fontSize: 26, color: "#CCC" }}>+</span><span style={{ fontSize: 10, color: "#AAA" }}>Photo</span></div>
-        </div>
+        <PhotoPicker ficheId={form.id} photos={form.photoIds} onFiles={(files) => addPhotos(files, "fiche")} onRemove={(p) => setForm((f) => ({ ...f, photoIds: f.photoIds.filter((x) => x !== p) }))} />
       </div>
       <div style={S.row}><button style={{ ...S.btnSecondary, flex: 1 }} onClick={() => setStep(1)}>← Relevés</button><button style={{ ...S.btnPrimary, flex: 2, marginTop: 6 }} onClick={() => setStep(3)}>Signatures →</button></div>
     </div>
@@ -589,38 +701,39 @@ export default function App() {
     </div>
   );
 
-  const renderRecap = (readOnly = false, ficheId = null) => (
+  const renderRecap = (f, readOnly) => (
     <div>
       <div style={S.card}>
         <div style={S.cardTitle}>📋 Chantier</div>
-        {[["Client", form.chantierNom], ["Adresse", form.chantierAdresse], ["Contact", form.clientNom + (form.clientTel ? ` — ${form.clientTel}` : "")], ["Technicien", form.technicien], ["Date", form.date]].map(([k, v]) => v ? <div key={k} style={S.summaryRow}><span style={S.summaryKey}>{k}</span><span style={S.summaryVal}>{v}</span></div> : null)}
-        {form.gps && (
+        {[["Client", f.chantierNom], ["Adresse", f.chantierAdresse], ["Contact", (f.clientNom || "") + (f.clientTel ? ` — ${f.clientTel}` : "")], ["Technicien", f.technicien], ["Date", f.date]].map(([k, v]) => v ? <div key={k} style={S.summaryRow}><span style={S.summaryKey}>{k}</span><span style={S.summaryVal}>{v}</span></div> : null)}
+        {f.gps && (
           <div style={{ padding: "9px 0", borderBottom: `1px solid ${C.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={S.summaryKey}>📍 GPS</span>
-            <a href={`https://www.google.com/maps?q=${form.gps.lat},${form.gps.lng}`} target="_blank" rel="noreferrer"
+            <a href={`https://www.google.com/maps?q=${f.gps.lat},${f.gps.lng}`} target="_blank" rel="noreferrer"
               style={{ fontSize: 13, fontWeight: 600, color: "#1565C0", textDecoration: "none" }}>
-              {form.gps.lat.toFixed(5)}, {form.gps.lng.toFixed(5)} 🗺️
+              {f.gps.lat.toFixed(5)}, {f.gps.lng.toFixed(5)} 🗺️
             </a>
           </div>
         )}
       </div>
       <div style={S.card}>
-        <div style={S.cardTitle}>📐 Relevés ({(form.items || []).length})</div>
-        {(form.items || []).map((item, i) => <ItemSummaryCard key={item.uid || i} item={item} index={i + 1} />)}
+        <div style={S.cardTitle}>📐 Relevés ({(f.items || []).length})</div>
+        {(f.items || []).map((item, i) => <ItemSummaryCard key={item.uid || i} ficheId={f.id} item={item} index={i + 1} />)}
       </div>
-      {form.promesses && <div style={S.card}><div style={S.cardTitle}>🤝 Promesses</div><p style={{ fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-line", color: "#333", margin: 0 }}>{form.promesses}</p></div>}
-      {form.outils?.length > 0 && <div style={S.card}><div style={S.cardTitle}>🔧 Outils</div>{form.outils.map((o) => <span key={o} style={S.tag()}>{o}</span>)}{form.observations && <p style={{ fontSize: 12, color: "#555", marginTop: 6, margin: 0 }}>{form.observations}</p>}</div>}
-      {form.photos?.length > 0 && <div style={S.card}><div style={S.cardTitle}>📸 Photos</div><div style={S.photoGrid}>{form.photos.map((p, i) => <img key={i} src={p} style={S.photoThumb} alt="" />)}</div></div>}
+      {itemHasContent(f.draftItem) && <div style={S.card}><div style={S.cardTitle}>⏳ Relevé non terminé</div><ItemSummaryCard ficheId={f.id} item={f.draftItem} index="?" /></div>}
+      {f.promesses && <div style={S.card}><div style={S.cardTitle}>🤝 Promesses</div><p style={{ fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-line", color: "#333", margin: 0 }}>{f.promesses}</p></div>}
+      {f.outils?.length > 0 && <div style={S.card}><div style={S.cardTitle}>🔧 Outils</div>{f.outils.map((o) => <span key={o} style={S.tag()}>{o}</span>)}{f.observations && <p style={{ fontSize: 12, color: "#555", marginTop: 6, margin: 0 }}>{f.observations}</p>}</div>}
+      {photosOf(f).length > 0 && <div style={S.card}><div style={S.cardTitle}>📸 Photos</div><div style={S.photoGrid}>{photosOf(f).map((p, i) => <Photo key={i} ficheId={f.id} photo={p} />)}</div></div>}
       <div style={S.card}>
         <div style={S.cardTitle}>✍️ Signatures</div>
         <div style={S.row}>
           <div style={S.flex1}>
-            <div style={{ fontSize: 11, color: C.gray, marginBottom: 4 }}>Poseur — {form.nomMacon || "—"}</div>
-            {form.sigMacon ? <img src={form.sigMacon} style={{ width: "100%", height: 65, border: "1px solid #E0DDD8", borderRadius: 8, objectFit: "contain" }} alt="" /> : <div style={{ height: 65, border: "2px dashed #CCC", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", color: "#CCC", fontSize: 11 }}>Non signé</div>}
+            <div style={{ fontSize: 11, color: C.gray, marginBottom: 4 }}>Poseur — {f.nomMacon || "—"}</div>
+            {f.sigMacon ? <img src={f.sigMacon} style={{ width: "100%", height: 65, border: "1px solid #E0DDD8", borderRadius: 8, objectFit: "contain" }} alt="" /> : <div style={{ height: 65, border: "2px dashed #CCC", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", color: "#CCC", fontSize: 11 }}>Non signé</div>}
           </div>
           <div style={S.flex1}>
-            <div style={{ fontSize: 11, color: C.gray, marginBottom: 4 }}>Client — {form.nomClient || "—"}</div>
-            {form.sigClient ? <img src={form.sigClient} style={{ width: "100%", height: 65, border: "1px solid #E0DDD8", borderRadius: 8, objectFit: "contain" }} alt="" /> : <div style={{ height: 65, border: "2px dashed #CCC", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", color: "#CCC", fontSize: 11 }}>Non signé</div>}
+            <div style={{ fontSize: 11, color: C.gray, marginBottom: 4 }}>Client — {f.nomClient || "—"}</div>
+            {f.sigClient ? <img src={f.sigClient} style={{ width: "100%", height: 65, border: "1px solid #E0DDD8", borderRadius: 8, objectFit: "contain" }} alt="" /> : <div style={{ height: 65, border: "2px dashed #CCC", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", color: "#CCC", fontSize: 11 }}>Non signé</div>}
           </div>
         </div>
       </div>
@@ -628,23 +741,26 @@ export default function App() {
       {/* Boutons action */}
       {!readOnly ? (
         <>
-          <button style={{ ...S.btnPrimary, opacity: saving ? 0.6 : 1 }} onClick={saveFiche} disabled={saving}>{saving ? "⏳ Enregistrement…" : "☁️ Enregistrer & synchroniser"}</button>
+          <button style={S.btnPrimary} onClick={finishFiche} disabled={!!busy}>✅ Terminer la fiche</button>
           <button style={S.btnSecondary} onClick={() => setStep(3)}>← Modifier</button>
         </>
       ) : (
         <>
-          <button style={S.btnBlue} onClick={() => exportPDF(form)}>📄 Télécharger en PDF</button>
-          {ficheId && (
-            confirmDelete === ficheId ? (
+          {f.statut === "brouillon" && (localIds.has(f.id)
+            ? <button style={S.btnPrimary} onClick={() => openDraft(f)}>✏️ Reprendre la saisie</button>
+            : <button style={S.btnPrimary} onClick={() => copyDraft(f)}>✏️ Reprendre une copie sur cet appareil</button>)}
+          <button style={S.btnBlue} onClick={() => exportPDF(f)}>📄 Télécharger en PDF</button>
+          {(
+            confirmDelete === f.id ? (
               <div style={{ ...S.card, background: "#FEE8E8", border: "1.5px solid #C0392B", marginTop: 8 }}>
                 <div style={{ fontSize: 14, fontWeight: 600, color: "#C0392B", marginBottom: 10 }}>⚠️ Supprimer définitivement cette fiche ?</div>
                 <div style={S.row}>
-                  <button style={{ ...S.btnDanger, flex: 1, width: "auto", padding: "12px" }} onClick={() => deleteFiche(ficheId)}>Oui, supprimer</button>
+                  <button style={{ ...S.btnDanger, flex: 1, width: "auto", padding: "12px" }} onClick={() => deleteFiche(f)}>Oui, supprimer</button>
                   <button style={{ ...S.btnSmall, flex: 1, padding: "12px" }} onClick={() => setConfirmDelete(null)}>Annuler</button>
                 </div>
               </div>
             ) : (
-              <button style={{ ...S.btnSecondary, color: "#C0392B", marginTop: 6 }} onClick={() => setConfirmDelete(ficheId)}>🗑️ Supprimer cette fiche</button>
+              <button style={{ ...S.btnSecondary, color: "#C0392B", marginTop: 6 }} onClick={() => setConfirmDelete(f.id)}>🗑️ Supprimer cette fiche</button>
             )
           )}
         </>
@@ -669,9 +785,13 @@ export default function App() {
       {step === 1 && renderStep1()}
       {step === 2 && renderStep2()}
       {step === 3 && renderStep3()}
-      {step === 4 && renderRecap(false)}
+      {step === 4 && renderRecap(form, false)}
     </div>
   );
+
+  const cloudError = syncError || remoteError;
+
+  if (!ready) return <div style={{ ...S.app, padding: 40, textAlign: "center" }}>⏳ Chargement…</div>;
 
   return (
     <div style={S.app}>
@@ -681,8 +801,11 @@ export default function App() {
           <div style={{ color: "#fff", fontSize: 15, fontWeight: 700 }}>Isol Confort</div>
           <div style={{ color: "#777", fontSize: 11 }}>Prise de mesure terrain</div>
         </div>
-        {view !== "home" && <button onClick={() => { setView("home"); setStep(0); setAdding(false); setConfirmDelete(null); }} style={{ marginLeft: "auto", background: "transparent", border: "1px solid #444", color: "#CCC", borderRadius: 8, padding: "5px 11px", fontSize: 11, cursor: "pointer" }}>🏠</button>}
+        {view !== "home" && <button onClick={goHome} style={{ marginLeft: "auto", background: "transparent", border: "1px solid #444", color: "#CCC", borderRadius: 8, padding: "5px 11px", fontSize: 11, cursor: "pointer" }}>🏠</button>}
       </div>
+      {localError && <div role="alert" style={{ background: "#C0392B", color: "#fff", padding: "12px 16px", fontSize: 14, fontWeight: 600 }}>⚠️ {localError}</div>}
+      {notice && <div role="status" style={{ background: "#2E7D32", color: "#fff", padding: "10px 16px", fontSize: 14, fontWeight: 600 }}>{notice}</div>}
+      {busy && <div style={{ position: "fixed", inset: 0, zIndex: 200, background: "rgba(0,0,0,0.55)", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 17, fontWeight: 700 }}>⏳ {busy}</div>}
       <div style={S.body}>
         {view === "home" && (
           <div>
@@ -691,28 +814,42 @@ export default function App() {
               <div style={{ fontSize: 21, fontWeight: 800, marginBottom: 5 }}>Prise de mesure</div>
               <div style={{ fontSize: 13, color: C.gray }}>Isol Confort — Outil terrain</div>
             </div>
-            <button style={{ ...S.btnPrimary, fontSize: 17, padding: 18 }} onClick={() => { setForm(emptyForm()); setStep(0); setAdding(false); setView("new"); }}>➕ Nouvelle fiche de mesure</button>
-            <button style={S.btnSecondary} onClick={() => setView("list")}>📁 Fiches enregistrées {loading ? "…" : `(${fiches.length})`}</button>
-            <div style={{ ...S.card, marginTop: 22, background: "#FFF0E8", boxShadow: "none" }}>
-              <div style={{ fontSize: 12, color: C.orange, fontWeight: 700, marginBottom: 5 }}>☁️ Synchronisation active</div>
-              <div style={{ fontSize: 12, color: "#7A3800", lineHeight: 1.7 }}>Toutes les fiches sont sauvegardées en temps réel et accessibles par tous les employés depuis n'importe quel appareil.</div>
-            </div>
+            {drafts.map((f) => <button key={f.id} style={{ ...S.btnSecondary, marginBottom: 8, background: "#FFF0E8", color: C.orange }} onClick={() => openDraft(f)}>✏️ Reprendre : {f.chantierNom || "fiche sans nom"}</button>)}
+            <button style={{ ...S.btnPrimary, fontSize: 17, padding: 18 }} onClick={() => openDraft(emptyForm())}>➕ Nouvelle fiche de mesure</button>
+            <button style={S.btnSecondary} onClick={() => go("list")}>📁 Fiches enregistrées ({fiches.length})</button>
+            {connected === false && (
+              <form style={{ ...S.card, marginTop: 22 }} onSubmit={submitLogin}>
+                <div style={S.cardTitle}>🔐 Connexion de l'équipe</div>
+                <div style={{ fontSize: 13, color: "#555", lineHeight: 1.6, marginBottom: 10 }}>Sans connexion, les fiches restent <b>uniquement sur ce téléphone</b>. Entre le code de l'équipe une fois pour les envoyer dans le cloud.</div>
+                <input style={S.input} type="password" autoComplete="current-password" aria-label="Code de l'équipe" value={code} onChange={(e) => setCode(e.target.value)} placeholder="Code de l'équipe" />
+                {loginError && <div style={{ color: "#C0392B", fontSize: 13, marginBottom: 8 }}>{loginError}</div>}
+                <button style={{ ...S.btnBlue, marginTop: 0 }} disabled={!code || !!busy}>Se connecter</button>
+              </form>
+            )}
+            {connected && (
+              <div style={{ ...S.card, marginTop: 22, background: pending || cloudError ? "#FFF0E8" : "#E8F5E9", boxShadow: "none", fontSize: 13, lineHeight: 1.6 }}>
+                {cloudError ? `⚠️ ${cloudError} Tes fiches restent sur ce téléphone.`
+                  : pending ? `📱 ${pending} fiche(s) sur ce téléphone, envoi au cloud dès qu'il y a du réseau.`
+                  : "☁️ Tout est sauvegardé dans le cloud."}
+              </div>
+            )}
           </div>
         )}
         {view === "new" && renderNew()}
         {view === "list" && (
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
-              <button style={S.btnSmall} onClick={() => setView("home")}>← Retour</button>
+              <button style={S.btnSmall} onClick={goHome}>← Retour</button>
               <span style={{ fontSize: 17, fontWeight: 800 }}>Fiches ({fiches.length})</span>
             </div>
-            {loading && <div style={{ textAlign: "center", color: "#AAA", padding: 40 }}>⏳ Chargement…</div>}
-            {!loading && fiches.length === 0 && <div style={{ textAlign: "center", color: "#AAA", padding: 40 }}>Aucune fiche</div>}
+            {cloudError && <div style={{ ...S.card, background: "#FFF0E8", fontSize: 13 }}>⚠️ {cloudError}</div>}
+            {connected === false && <div style={{ ...S.card, background: "#FFF0E8", fontSize: 13 }}>🔐 Non connecté : seules les fiches de ce téléphone sont affichées. Connecte-toi depuis l'accueil.</div>}
+            {fiches.length === 0 && <div style={{ textAlign: "center", color: "#AAA", padding: 40 }}>Aucune fiche</div>}
             {fiches.map((f) => (
-              <div key={f.id} style={{ ...S.card, cursor: "pointer" }} onClick={() => { setForm(f); setView("detail"); }}>
+              <div key={f.id} style={{ ...S.card, cursor: "pointer" }} onClick={() => { setDetail(f); go("detail"); }}>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: 15 }}>{f.chantierNom}</div>
+                    <div style={{ fontWeight: 700, fontSize: 15 }}>{f.chantierNom || "Sans nom"}</div>
                     <div style={{ color: C.gray, fontSize: 12, marginTop: 2 }}>{f.chantierAdresse}</div>
                     <div style={{ marginTop: 7 }}>{(f.items || []).map((item, i) => { const o = getOuvrage(item.type); return <span key={i} style={S.tag()}>{o?.icon} {item.type === "autre" ? item.labelAutre : o?.label}</span>; })}</div>
                   </div>
@@ -720,6 +857,8 @@ export default function App() {
                     <div style={{ fontSize: 11, color: C.gray }}>{f.date}</div>
                     <div style={{ fontSize: 11, color: C.gray }}>{(f.items || []).length} relevé(s)</div>
                     <div style={{ marginTop: 5 }}>
+                      {f.statut === "brouillon" && <span style={S.tag()}>⏳ En cours</span>}
+                      {syncBadge(f)}
                       {f.sigClient && <span style={S.tag("green")}>✅ Client</span>}
                       {f.sigMacon && <span style={S.tag("green")}>✅ Poseur</span>}
                     </div>
@@ -727,15 +866,16 @@ export default function App() {
                 </div>
               </div>
             ))}
+            {remote.length >= max && <button style={S.btnSecondary} onClick={() => setMax(max + 30)}>Afficher les fiches plus anciennes</button>}
           </div>
         )}
-        {view === "detail" && (
+        {view === "detail" && detail && (
           <div>
             <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
-              <button style={S.btnSmall} onClick={() => { setView("list"); setConfirmDelete(null); }}>← Retour</button>
-              <span style={{ fontSize: 17, fontWeight: 800, flex: 1 }}>{form.chantierNom}</span>
+              <button style={S.btnSmall} onClick={() => go("list")}>← Retour</button>
+              <span style={{ fontSize: 17, fontWeight: 800, flex: 1 }}>{detail.chantierNom || "Sans nom"}</span>
             </div>
-            {renderRecap(true, form.id)}
+            {renderRecap(detail, true)}
           </div>
         )}
       </div>

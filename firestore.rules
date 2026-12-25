@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Seul le compte de l'équipe accède aux fiches et à leurs photos. Pas de date d'expiration.
+    match /fiches/{document=**} {
+      allow read, write: if request.auth != null
+        && request.auth.token.email == 'equipe@isol-confort.invalid';
+    }
+  }
+}
