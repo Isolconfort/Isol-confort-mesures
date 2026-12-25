@@ -2,7 +2,7 @@
 const P=(id,zone,cat,name,town,note,x={})=>({id,zone,cat,name,town,note,...x});
 const T=(id,title,text)=>({id,title,text});
 module.exports={rev:1,
-brand:{name:"Your France Guide",line:"Hand-picked places, honest advice and help when you need it.",planner:"",whatsapp:"",phone:"",email:""},
+brand:{name:"Les Escales d'Estelle",line:"Hand-picked places, honest advice and help when you need it.",planner:"",whatsapp:"",phone:"",email:""},
 zones:[
 {id:"paris",name:"Paris",short:"Paris",depts:"75",intro:"Walk more than you ride: most of the city's best moments happen between two sights."},
 {id:"riviera",name:"French Riviera",short:"Nice",depts:"06",intro:"Baroque old towns, pebble beaches and coastal paths, linked by a train that runs along the sea."},
